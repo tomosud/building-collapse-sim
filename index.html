@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ビル破壊シミュレーター</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b0e14;font-family:system-ui,"Segoe UI",sans-serif}
+  #app{position:fixed;inset:0}
+  #panel{position:fixed;top:12px;left:12px;background:rgba(15,18,28,.85);color:#dde3ee;padding:14px 16px;border-radius:12px;font-size:13px;backdrop-filter:blur(6px);min-width:220px;user-select:none}
+  #panel h1{font-size:15px;margin:0 0 10px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:6px 0}
+  .row input[type=range]{width:110px}
+  .row span{min-width:2em;text-align:right;opacity:.85}
+  .btns{display:flex;gap:8px;margin-top:10px}
+  button{flex:1;border:0;border-radius:8px;padding:8px 10px;font-size:13px;cursor:pointer;color:#fff}
+  #rebuild{background:#3b82f6}
+  #blast{background:#ef4444}
+  button:active{filter:brightness(1.25)}
+  #stats{margin-top:10px;opacity:.75;font-size:12px;line-height:1.6}
+  #hint{margin-top:8px;opacity:.55;font-size:11px;line-height:1.5}
+  #loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:#9fb0cc;background:#0b0e14;font-size:14px;z-index:10}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="panel">
+  <h1>🏢 ビル破壊シミュレーター</h1>
+  <div class="row"><label>階数</label><input id="floors" type="range" min="1" max="20" value="5"><span id="floorsV">5</span></div>
+  <div class="row"><label>柱の列 X</label><input id="nx" type="range" min="2" max="9" value="3"><span id="nxV">3</span></div>
+  <div class="row"><label>柱の列 Z</label><input id="nz" type="range" min="2" max="9" value="3"><span id="nzV">3</span></div>
+  <div class="btns"><button id="rebuild">建て直す</button><button id="blast">発破 💥</button></div>
+  <div id="stats"></div>
+  <div id="hint">クリック：鉄球を発射<br>ドラッグ：視点回転 / ホイール：ズーム</div>
+</div>
+<div id="loading">物理エンジン読み込み中…</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import RAPIER from 'https://cdn.jsdelivr.net/npm/@dimforge/rapier3d-compat@0.14.0/+esm';
+
+await RAPIER.init();
+document.getElementById('loading').remove();
+
+// ---------- three.js setup ----------
+const container = document.getElementById('app');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+container.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x10141f);
+scene.fog = new THREE.Fog(0x10141f, 70, 180);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 500);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.maxPolarAngle = Math.PI / 2 - 0.02;
+
+scene.add(new THREE.HemisphereLight(0xbfd4ff, 0x3a3228, 0.9));
+const sun = new THREE.DirectionalLight(0xfff2dd, 2.2);
+sun.position.set(25, 45, 15);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+const sc = sun.shadow.camera;
+sc.left = sc.bottom = -50; sc.right = sc.top = 50; sc.far = 140;
+scene.add(sun);
+
+const groundMesh = new THREE.Mesh(
+  new THREE.CircleGeometry(130, 64),
+  new THREE.MeshStandardMaterial({ color: 0x232a38, roughness: 1 })
+);
+groundMesh.rotation.x = -Math.PI / 2;
+groundMesh.receiveShadow = true;
+scene.add(groundMesh);
+const grid = new THREE.GridHelper(130, 65, 0x33415c, 0x1d2535);
+grid.position.y = 0.01;
+scene.add(grid);
+
+// ---------- building parameters ----------
+const S = 2;          // 柱の間隔
+const FLOOR_H = 1.6;  // 柱(=階)の高さ
+const COL_W = 0.35;   // 柱の太さ
+const SLAB_T = 0.25;  // 床スラブの厚み
+
+const COL_BASE = 0x8fa3bf;
+const TILE_BASE = 0xb8b2a7;
+
+const colMat  = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 });
+const tileMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 });
+const ballMat = new THREE.MeshStandardMaterial({ color: 0x3a4250, roughness: 0.35, metalness: 0.85 });
+const ballGeo = new THREE.SphereGeometry(0.7, 24, 16);
+
+let world = null;
+let colMesh = null, tileMesh = null;
+let bodies = [];   // { body, mesh, idx }
+let balls = [];
+const dummy = new THREE.Object3D();
+const tmpColor = new THREE.Color();
+
+const ui = {
+  floors: document.getElementById('floors'),
+  nx: document.getElementById('nx'),
+  nz: document.getElementById('nz'),
+  stats: document.getElementById('stats'),
+};
+
+function clearSim() {
+  for (const m of [colMesh, tileMesh]) {
+    if (m) { scene.remove(m); m.geometry.dispose(); m.dispose(); }
+  }
+  colMesh = tileMesh = null;
+  for (const b of balls) scene.remove(b.mesh);
+  balls = [];
+  bodies = [];
+  if (world) { world.free(); world = null; }
+}
+
+function addBlock(mesh, idx, x, y, z, hx, hy, hz, baseHex) {
+  const body = world.createRigidBody(
+    RAPIER.RigidBodyDesc.dynamic().setTranslation(x, y, z)
+  );
+  world.createCollider(
+    RAPIER.ColliderDesc.cuboid(hx, hy, hz).setFriction(0.7).setRestitution(0.02),
+    body
+  );
+  bodies.push({ body, mesh, idx });
+  tmpColor.setHex(baseHex).multiplyScalar(0.88 + Math.random() * 0.24);
+  mesh.setColorAt(idx, tmpColor);
+}
+
+function build() {
+  clearSim();
+  world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+  world.createCollider(
+    RAPIER.ColliderDesc.cuboid(150, 1, 150).setTranslation(0, -1, 0).setFriction(0.9)
+  );
+
+  const F = +ui.floors.value, NX = +ui.nx.value, NZ = +ui.nz.value;
+  const nCols = F * NX * NZ;
+  const nTiles = F * (NX - 1) * (NZ - 1);
+
+  colMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(COL_W, FLOOR_H, COL_W), colMat, nCols);
+  tileMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(S, SLAB_T, S), tileMat, nTiles);
+  for (const m of [colMesh, tileMesh]) {
+    m.castShadow = m.receiveShadow = true;
+    m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    scene.add(m);
+  }
+
+  const x0 = -(NX - 1) * S / 2, z0 = -(NZ - 1) * S / 2;
+  let ci = 0, ti = 0;
+  for (let f = 0; f < F; f++) {
+    const base = f * (FLOOR_H + SLAB_T);
+    for (let ix = 0; ix < NX; ix++)
+      for (let iz = 0; iz < NZ; iz++)
+        addBlock(colMesh, ci++, x0 + ix * S, base + FLOOR_H / 2, z0 + iz * S,
+                 COL_W / 2, FLOOR_H / 2, COL_W / 2, COL_BASE);
+    for (let ix = 0; ix < NX - 1; ix++)
+      for (let iz = 0; iz < NZ - 1; iz++)
+        addBlock(tileMesh, ti++, x0 + (ix + 0.5) * S, base + FLOOR_H + SLAB_T / 2, z0 + (iz + 0.5) * S,
+                 S / 2, SLAB_T / 2, S / 2, TILE_BASE);
+  }
+  colMesh.instanceColor.needsUpdate = true;
+  if (tileMesh.instanceColor) tileMesh.instanceColor.needsUpdate = true;
+
+  // カメラをビルの規模に合わせる
+  const h = F * (FLOOR_H + SLAB_T);
+  const w = Math.max(NX, NZ) * S;
+  controls.target.set(0, h * 0.45, 0);
+  camera.position.set(w * 1.5 + 9, h * 0.7 + 7, w * 2.0 + 13);
+  updateStats();
+}
+
+// ---------- 鉄球発射 ----------
+const raycaster = new THREE.Raycaster();
+let downPos = null;
+renderer.domElement.addEventListener('pointerdown', e => { downPos = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!downPos) return;
+  const dx = e.clientX - downPos[0], dy = e.clientY - downPos[1];
+  downPos = null;
+  if (dx * dx + dy * dy > 25) return; // ドラッグは視点操作
+  shoot(e);
+});
+
+function shoot(e) {
+  const ndc = new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const d = raycaster.ray.direction;
+  const SPEED = 35;
+  const body = world.createRigidBody(
+    RAPIER.RigidBodyDesc.dynamic()
+      .setTranslation(camera.position.x, camera.position.y, camera.position.z)
+      .setLinvel(d.x * SPEED, d.y * SPEED, d.z * SPEED)
+      .setCcdEnabled(true)
+  );
+  world.createCollider(
+    RAPIER.ColliderDesc.ball(0.7).setDensity(12).setFriction(0.6).setRestitution(0.1),
+    body
+  );
+  const mesh = new THREE.Mesh(ballGeo, ballMat);
+  mesh.castShadow = true;
+  scene.add(mesh);
+  balls.push({ body, mesh });
+  if (balls.length > 12) {
+    const old = balls.shift();
+    world.removeRigidBody(old.body);
+    scene.remove(old.mesh);
+  }
+}
+
+// ---------- 発破 ----------
+function blast() {
+  if (!world) return;
+  const c = new THREE.Vector3(0, 0.6, 0);
+  const dir = new THREE.Vector3();
+  for (const b of bodies) {
+    const t = b.body.translation();
+    dir.set(t.x - c.x, t.y - c.y, t.z - c.z);
+    const dist = Math.max(dir.length(), 0.8);
+    dir.normalize();
+    dir.y += 0.55;
+    dir.normalize();
+    const m = b.body.mass();
+    const v = 30 / (1 + 0.3 * dist * dist); // 距離減衰
+    b.body.applyImpulse({ x: dir.x * v * m, y: dir.y * v * m, z: dir.z * v * m }, true);
+  }
+}
+
+// ---------- 毎フレーム同期 ----------
+function sync() {
+  for (const b of bodies) {
+    const t = b.body.translation(), r = b.body.rotation();
+    dummy.position.set(t.x, t.y, t.z);
+    dummy.quaternion.set(r.x, r.y, r.z, r.w);
+    dummy.updateMatrix();
+    b.mesh.setMatrixAt(b.idx, dummy.matrix);
+  }
+  if (colMesh) colMesh.instanceMatrix.needsUpdate = true;
+  if (tileMesh) tileMesh.instanceMatrix.needsUpdate = true;
+  for (const b of balls) {
+    const t = b.body.translation();
+    b.mesh.position.set(t.x, t.y, t.z);
+    const r = b.body.rotation();
+    b.mesh.quaternion.set(r.x, r.y, r.z, r.w);
+  }
+}
+
+let fps = 60, frames = 0, fpsT = performance.now();
+function updateStats() {
+  ui.stats.textContent = `ブロック数: ${bodies.length}　FPS: ${fps}`;
+}
+
+// ---------- main loop (固定タイムステップ) ----------
+const STEP = 1000 / 60;
+let acc = 0, last = performance.now();
+function animate(now) {
+  requestAnimationFrame(animate);
+  acc += Math.min(now - last, 100);
+  last = now;
+  while (acc >= STEP) { world.step(); acc -= STEP; }
+  sync();
+  controls.update();
+  renderer.render(scene, camera);
+  frames++;
+  if (now - fpsT > 500) {
+    fps = Math.round(frames * 1000 / (now - fpsT));
+    frames = 0; fpsT = now;
+    updateStats();
+  }
+}
+
+// ---------- UI ----------
+for (const id of ['floors', 'nx', 'nz']) {
+  const el = document.getElementById(id);
+  el.addEventListener('input', () => { document.getElementById(id + 'V').textContent = el.value; });
+  el.addEventListener('change', build);
+}
+document.getElementById('rebuild').addEventListener('click', build);
+document.getElementById('blast').addEventListener('click', blast);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+build();
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
