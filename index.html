@@ -29,6 +29,7 @@
   <div class="row"><label>階数</label><input id="floors" type="range" min="1" max="20" value="5"><span id="floorsV">5</span></div>
   <div class="row"><label>柱の列 X</label><input id="nx" type="range" min="2" max="9" value="3"><span id="nxV">3</span></div>
   <div class="row"><label>柱の列 Z</label><input id="nz" type="range" min="2" max="9" value="3"><span id="nzV">3</span></div>
+  <div class="row"><label>接着強度</label><input id="glue" type="range" min="0" max="10" value="4"><span id="glueV">4</span></div>
   <div class="btns"><button id="rebuild">建て直す</button><button id="blast">発破 💥</button></div>
   <div id="stats"></div>
   <div id="hint">クリック：鉄球を発射<br>ドラッグ：視点回転 / ホイール：ズーム</div>
@@ -114,8 +115,12 @@ const ui = {
   floors: document.getElementById('floors'),
   nx: document.getElementById('nx'),
   nz: document.getElementById('nz'),
+  glue: document.getElementById('glue'),
   stats: document.getElementById('stats'),
 };
+
+let joints = [];      // { j, bA, bB, a1, a2 } 破壊可能な接着ジョイント
+let breakDist = 0.08; // ひずみがこれを超えたら接着が剥がれる
 
 function clearSim() {
   for (const m of [colMesh, tileMesh]) {
@@ -125,6 +130,7 @@ function clearSim() {
   for (const b of balls) scene.remove(b.mesh);
   balls = [];
   bodies = [];
+  joints = [];
   if (world) { world.free(); world = null; }
 }
 
@@ -133,19 +139,67 @@ function addBlock(mesh, idx, x, y, z, hx, hy, hz, baseHex) {
     RAPIER.RigidBodyDesc.dynamic().setTranslation(x, y, z)
   );
   world.createCollider(
-    RAPIER.ColliderDesc.cuboid(hx, hy, hz).setFriction(0.7).setRestitution(0.02),
+    RAPIER.ColliderDesc.cuboid(hx, hy, hz).setDensity(10).setFriction(0.7).setRestitution(0.02),
     body
   );
   bodies.push({ body, mesh, idx });
   tmpColor.setHex(baseHex).multiplyScalar(0.88 + Math.random() * 0.24);
   mesh.setColorAt(idx, tmpColor);
+  return body;
 }
 
+// 2つのブロックを点 p で接着（ひずみが閾値を超えると剥がれる）
+function glueBlocks(bA, bB, p) {
+  const t1 = bA.translation(), t2 = bB.translation();
+  const a1 = { x: p.x - t1.x, y: p.y - t1.y, z: p.z - t1.z };
+  const a2 = { x: p.x - t2.x, y: p.y - t2.y, z: p.z - t2.z };
+  const q = { x: 0, y: 0, z: 0, w: 1 };
+  const j = world.createImpulseJoint(RAPIER.JointData.fixed(a1, q, a2, q), bA, bB, true);
+  if (j.setContactsEnabled) j.setContactsEnabled(false);
+  joints.push({ j, bA, bB, a1, a2 });
+}
+
+function applyRot(q, v, out) {
+  const tx = 2 * (q.y * v.z - q.z * v.y);
+  const ty = 2 * (q.z * v.x - q.x * v.z);
+  const tz = 2 * (q.x * v.y - q.y * v.x);
+  out.x = v.x + q.w * tx + q.y * tz - q.z * ty;
+  out.y = v.y + q.w * ty + q.z * tx - q.x * tz;
+  out.z = v.z + q.w * tz + q.x * ty - q.y * tx;
+}
+
+const _p1 = { x: 0, y: 0, z: 0 }, _p2 = { x: 0, y: 0, z: 0 };
+function updateJoints() {
+  if (!joints.length) return;
+  const bd2 = breakDist * breakDist;
+  let broke = false;
+  for (let i = joints.length - 1; i >= 0; i--) {
+    const J = joints[i];
+    if (J.bA.isSleeping() && J.bB.isSleeping()) continue;
+    applyRot(J.bA.rotation(), J.a1, _p1);
+    applyRot(J.bB.rotation(), J.a2, _p2);
+    const t1 = J.bA.translation(), t2 = J.bB.translation();
+    const dx = _p1.x + t1.x - _p2.x - t2.x;
+    const dy = _p1.y + t1.y - _p2.y - t2.y;
+    const dz = _p1.z + t1.z - _p2.z - t2.z;
+    if (dx * dx + dy * dy + dz * dz > bd2) {
+      world.removeImpulseJoint(J.j, true);
+      joints[i] = joints[joints.length - 1];
+      joints.pop();
+      broke = true;
+    }
+  }
+  if (broke) updateStats();
+}
+
+let groundBody = null;
 function build() {
   clearSim();
   world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+  groundBody = world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
   world.createCollider(
-    RAPIER.ColliderDesc.cuboid(150, 1, 150).setTranslation(0, -1, 0).setFriction(0.9)
+    RAPIER.ColliderDesc.cuboid(150, 1, 150).setTranslation(0, -1, 0).setFriction(0.9),
+    groundBody
   );
 
   const F = +ui.floors.value, NX = +ui.nx.value, NZ = +ui.nz.value;
@@ -162,16 +216,56 @@ function build() {
 
   const x0 = -(NX - 1) * S / 2, z0 = -(NZ - 1) * S / 2;
   let ci = 0, ti = 0;
+  const colB = [], tileB = [];
   for (let f = 0; f < F; f++) {
     const base = f * (FLOOR_H + SLAB_T);
-    for (let ix = 0; ix < NX; ix++)
+    colB[f] = []; tileB[f] = [];
+    for (let ix = 0; ix < NX; ix++) {
+      colB[f][ix] = [];
       for (let iz = 0; iz < NZ; iz++)
-        addBlock(colMesh, ci++, x0 + ix * S, base + FLOOR_H / 2, z0 + iz * S,
-                 COL_W / 2, FLOOR_H / 2, COL_W / 2, COL_BASE);
-    for (let ix = 0; ix < NX - 1; ix++)
+        colB[f][ix][iz] = addBlock(colMesh, ci++, x0 + ix * S, base + FLOOR_H / 2, z0 + iz * S,
+                                   COL_W / 2, FLOOR_H / 2, COL_W / 2, COL_BASE);
+    }
+    for (let ix = 0; ix < NX - 1; ix++) {
+      tileB[f][ix] = [];
       for (let iz = 0; iz < NZ - 1; iz++)
-        addBlock(tileMesh, ti++, x0 + (ix + 0.5) * S, base + FLOOR_H + SLAB_T / 2, z0 + (iz + 0.5) * S,
-                 S / 2, SLAB_T / 2, S / 2, TILE_BASE);
+        tileB[f][ix][iz] = addBlock(tileMesh, ti++, x0 + (ix + 0.5) * S, base + FLOOR_H + SLAB_T / 2, z0 + (iz + 0.5) * S,
+                                    S / 2, SLAB_T / 2, S / 2, TILE_BASE);
+    }
+  }
+
+  // 接着ジョイント生成（強度0なら接着なし＝バラバラ）
+  const strength = +ui.glue.value;
+  breakDist = strength * 0.008;
+  if (strength > 0) {
+    const corners = [[-1, -1], [-1, 0], [0, -1], [0, 0]];
+    for (let f = 0; f < F; f++) {
+      const base = f * (FLOOR_H + SLAB_T);
+      for (let ix = 0; ix < NX; ix++)
+        for (let iz = 0; iz < NZ; iz++) {
+          const col = colB[f][ix][iz];
+          const cx = x0 + ix * S, cz = z0 + iz * S;
+          if (f === 0) glueBlocks(groundBody, col, { x: cx, y: 0, z: cz }); // 基礎
+          for (const [ox, oz] of corners) {
+            const above = tileB[f][ix + ox]?.[iz + oz];
+            if (above) glueBlocks(col, above, { x: cx, y: base + FLOOR_H, z: cz });
+            if (f > 0) {
+              const below = tileB[f - 1][ix + ox]?.[iz + oz];
+              if (below) glueBlocks(col, below, { x: cx, y: base, z: cz });
+            }
+          }
+        }
+      const slabY = base + FLOOR_H + SLAB_T / 2;
+      for (let ix = 0; ix < NX - 1; ix++)
+        for (let iz = 0; iz < NZ - 1; iz++) {
+          if (ix < NX - 2)
+            glueBlocks(tileB[f][ix][iz], tileB[f][ix + 1][iz],
+                       { x: x0 + (ix + 1) * S, y: slabY, z: z0 + (iz + 0.5) * S });
+          if (iz < NZ - 2)
+            glueBlocks(tileB[f][ix][iz], tileB[f][ix][iz + 1],
+                       { x: x0 + (ix + 0.5) * S, y: slabY, z: z0 + (iz + 1) * S });
+        }
+    }
   }
   colMesh.instanceColor.needsUpdate = true;
   if (tileMesh.instanceColor) tileMesh.instanceColor.needsUpdate = true;
@@ -208,7 +302,7 @@ function shoot(e) {
       .setCcdEnabled(true)
   );
   world.createCollider(
-    RAPIER.ColliderDesc.ball(0.7).setDensity(12).setFriction(0.6).setRestitution(0.1),
+    RAPIER.ColliderDesc.ball(0.7).setDensity(15).setFriction(0.6).setRestitution(0.1),
     body
   );
   const mesh = new THREE.Mesh(ballGeo, ballMat);
@@ -227,6 +321,19 @@ function blast() {
   if (!world) return;
   const c = new THREE.Vector3(0, 0.6, 0);
   const dir = new THREE.Vector3();
+  // 爆心付近の接着を引き剥がす
+  const R = 4.5;
+  for (let i = joints.length - 1; i >= 0; i--) {
+    const J = joints[i];
+    applyRot(J.bB.rotation(), J.a2, _p1);
+    const t = J.bB.translation();
+    const dx = _p1.x + t.x - c.x, dy = _p1.y + t.y - c.y, dz = _p1.z + t.z - c.z;
+    if (dx * dx + dy * dy + dz * dz < R * R) {
+      world.removeImpulseJoint(J.j, true);
+      joints[i] = joints[joints.length - 1];
+      joints.pop();
+    }
+  }
   for (const b of bodies) {
     const t = b.body.translation();
     dir.set(t.x - c.x, t.y - c.y, t.z - c.z);
@@ -235,7 +342,7 @@ function blast() {
     dir.y += 0.55;
     dir.normalize();
     const m = b.body.mass();
-    const v = 30 / (1 + 0.3 * dist * dist); // 距離減衰
+    const v = 45 / (1 + 0.25 * dist * dist); // 距離減衰
     b.body.applyImpulse({ x: dir.x * v * m, y: dir.y * v * m, z: dir.z * v * m }, true);
   }
 }
@@ -261,7 +368,7 @@ function sync() {
 
 let fps = 60, frames = 0, fpsT = performance.now();
 function updateStats() {
-  ui.stats.textContent = `ブロック数: ${bodies.length}　FPS: ${fps}`;
+  ui.stats.textContent = `ブロック数: ${bodies.length}　接着: ${joints.length}　FPS: ${fps}`;
 }
 
 // ---------- main loop (固定タイムステップ) ----------
@@ -271,7 +378,7 @@ function animate(now) {
   requestAnimationFrame(animate);
   acc += Math.min(now - last, 100);
   last = now;
-  while (acc >= STEP) { world.step(); acc -= STEP; }
+  while (acc >= STEP) { world.step(); updateJoints(); acc -= STEP; }
   sync();
   controls.update();
   renderer.render(scene, camera);
@@ -284,7 +391,7 @@ function animate(now) {
 }
 
 // ---------- UI ----------
-for (const id of ['floors', 'nx', 'nz']) {
+for (const id of ['floors', 'nx', 'nz', 'glue']) {
   const el = document.getElementById(id);
   el.addEventListener('input', () => { document.getElementById(id + 'V').textContent = el.value; });
   el.addEventListener('change', build);
